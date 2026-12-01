@@ -1,12 +1,23 @@
 #!/usr/bin/env python3
-"""Fetch iptv-org Chinese M3U and translate group-title categories to Chinese."""
+"""Fetch IPTV playlists, translate categories, and build a merged all.m3u."""
 
 import re
 import urllib.request
 from pathlib import Path
 
-SOURCE_URL = "https://iptv-org.github.io/iptv/languages/zho.m3u"
-OUTPUT_FILE = Path(__file__).resolve().parent / "zho_cn.m3u"
+BASE_DIR = Path(__file__).resolve().parent
+ZHO_OUTPUT = BASE_DIR / "zho_cn.m3u"
+ALL_OUTPUT = BASE_DIR / "all.m3u"
+
+USER_AGENT = "Mozilla/5.0 (compatible; iptv-cn/1.0)"
+TIMEOUT = 20
+
+SOURCES = [
+    ("澳洲本地台", "https://iptv-org.github.io/iptv/countries/au.m3u", "au"),
+    ("海外中文", "https://iptv-org.github.io/iptv/languages/zho.m3u", "zho"),
+    ("国内央视/卫视1", "https://live.zbds.top/tv/iptv4.m3u", "keep"),
+    ("国内央视/卫视2", "https://live.hacks.tools/tv/iptv4.m3u", "keep"),
+]
 
 GROUP_TITLE_RE = re.compile(r'group-title="([^"]*)"')
 
@@ -42,6 +53,12 @@ CATEGORY_MAP = {
 }
 
 
+def fetch(url: str) -> str:
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+        return response.read().decode("utf-8-sig", errors="replace")
+
+
 def translate_group_title(value: str) -> str:
     """Translate one group-title value; supports semicolon-separated categories."""
     if not value.strip():
@@ -50,26 +67,81 @@ def translate_group_title(value: str) -> str:
     return ";".join(CATEGORY_MAP.get(part, part) or "其他" for part in parts)
 
 
-def translate_line(line: str) -> str:
-    return GROUP_TITLE_RE.sub(
-        lambda match: 'group-title="{}"'.format(
-            translate_group_title(match.group(1))
-        ),
-        line,
-    )
+def zho_transform(line: str, overseas: bool = False) -> str:
+    def replace(match: re.Match) -> str:
+        translated = translate_group_title(match.group(1))
+        if overseas:
+            translated = ";".join(f"海外-{part}" for part in translated.split(";"))
+        return f'group-title="{translated}"'
+
+    return GROUP_TITLE_RE.sub(replace, line)
+
+
+def set_group_title(line: str, value: str) -> str:
+    """Force a group-title value, inserting it if absent."""
+    if GROUP_TITLE_RE.search(line):
+        return GROUP_TITLE_RE.sub(lambda _: f'group-title="{value}"', line)
+    head, separator, name = line.partition(",")
+    if separator:
+        return f'{head} group-title="{value}",{name}'
+    return f'{line} group-title="{value}"'
+
+
+def parse_entries(text: str, transform) -> list[tuple[str, str]]:
+    """Pair each #EXTINF line with the following stream URL."""
+    entries: list[tuple[str, str]] = []
+    pending: str | None = None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#EXTINF"):
+            pending = transform(line)
+            continue
+        if line.startswith("#"):
+            continue
+        if pending is not None:
+            entries.append((pending, line))
+            pending = None
+    return entries
 
 
 def main() -> None:
-    request = urllib.request.Request(
-        SOURCE_URL,
-        headers={"User-Agent": "Mozilla/5.0 (compatible; iptv-cn/1.0)"},
-    )
-    with urllib.request.urlopen(request, timeout=20) as response:
-        content = response.read().decode("utf-8-sig")
+    entries: list[tuple[str, str]] = []
+    seen_urls: set[str] = set()
 
-    translated = "".join(translate_line(line) for line in content.splitlines(keepends=True))
-    OUTPUT_FILE.write_text(translated, encoding="utf-8")
-    print(f"Saved {OUTPUT_FILE} ({len(translated.splitlines())} lines)")
+    for label, url, mode in SOURCES:
+        try:
+            text = fetch(url)
+        except Exception as exc:
+            print(f"[skip] {label} ({url}): {exc}")
+            continue
+
+        if mode == "au":
+            transform = lambda line: set_group_title(line, "澳洲本地")
+        elif mode == "zho":
+            translated_text = "".join(zho_transform(line) for line in text.splitlines(keepends=True))
+            ZHO_OUTPUT.write_text(translated_text, encoding="utf-8")
+            print(f"[saved] {ZHO_OUTPUT.name}: {len(translated_text.splitlines())} lines")
+            transform = lambda line: zho_transform(line, overseas=True)
+        else:
+            transform = lambda line: line
+
+        source_entries = parse_entries(text, transform)
+        added = 0
+        for extinf, stream_url in source_entries:
+            if stream_url in seen_urls:
+                continue
+            seen_urls.add(stream_url)
+            entries.append((extinf, stream_url))
+            added += 1
+        print(f"[ok] {label}: {len(source_entries)} channels, {added} added")
+
+    output = "#EXTM3U\n" + "".join(
+        f"{extinf}\n{stream_url}\n" for extinf, stream_url in entries
+    )
+    ALL_OUTPUT.write_text(output, encoding="utf-8")
+    print(f"[saved] {ALL_OUTPUT.name}: {len(entries)} channels, {len(seen_urls)} unique URLs")
 
 
 if __name__ == "__main__":
