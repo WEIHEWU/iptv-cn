@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fetch IPTV playlists, translate categories, and build a merged all.m3u."""
+"""Fetch IPTV sources, keep zho_cn.m3u, and build a 6-category all.m3u."""
 
 import re
 import urllib.request
@@ -15,9 +15,21 @@ TIMEOUT = 20
 SOURCES = [
     ("澳洲本地台", "https://iptv-org.github.io/iptv/countries/au.m3u", "au"),
     ("海外中文", "https://iptv-org.github.io/iptv/languages/zho.m3u", "zho"),
-    ("国内央视/卫视1", "https://live.zbds.top/tv/iptv4.m3u", "keep"),
-    ("国内央视/卫视2", "https://live.hacks.tools/tv/iptv4.m3u", "keep"),
+    ("国内央视/卫视1", "https://live.zbds.top/tv/iptv4.m3u", "cn"),
+    ("国内央视/卫视2", "https://live.hacks.tools/tv/iptv4.m3u", "cn"),
 ]
+
+CATEGORY_ORDER = [
+    "央视频道",
+    "卫视频道",
+    "港澳台",
+    "海外中文",
+    "澳洲本地",
+    "地方及其他",
+]
+
+HKMO_REGION_WORDS = ["港澳台", "香港", "台湾", "澳门"]
+HKMO_CHANNEL_WORDS = ["凤凰", "tvb", "翡翠", "明珠", "东森", "中天", "民视", "纬来"]
 
 GROUP_TITLE_RE = re.compile(r'group-title="([^"]*)"')
 
@@ -67,14 +79,20 @@ def translate_group_title(value: str) -> str:
     return ";".join(CATEGORY_MAP.get(part, part) or "其他" for part in parts)
 
 
-def zho_transform(line: str, overseas: bool = False) -> str:
-    def replace(match: re.Match) -> str:
-        translated = translate_group_title(match.group(1))
-        if overseas:
-            translated = ";".join(f"海外-{part}" for part in translated.split(";"))
-        return f'group-title="{translated}"'
+def zho_transform(line: str) -> str:
+    return GROUP_TITLE_RE.sub(
+        lambda match: f'group-title="{translate_group_title(match.group(1))}"',
+        line,
+    )
 
-    return GROUP_TITLE_RE.sub(replace, line)
+
+def get_group_title(line: str) -> str:
+    match = GROUP_TITLE_RE.search(line)
+    return match.group(1) if match else ""
+
+
+def get_channel_name(line: str) -> str:
+    return line.split(",", 1)[1] if "," in line else line
 
 
 def set_group_title(line: str, value: str) -> str:
@@ -87,7 +105,23 @@ def set_group_title(line: str, value: str) -> str:
     return f'{line} group-title="{value}"'
 
 
-def parse_entries(text: str, transform) -> list[tuple[str, str]]:
+def classify_cn(line: str) -> str:
+    """Map a domestic channel to one of the fixed categories."""
+    group = get_group_title(line).casefold()
+    name = get_channel_name(line).casefold()
+
+    if any(word in group or word in name for word in ("央视", "cctv")):
+        return "央视频道"
+    if "卫视" in group or "卫视" in name:
+        return "卫视频道"
+    if any(word in group for word in HKMO_REGION_WORDS) or any(
+        word in name for word in HKMO_CHANNEL_WORDS
+    ):
+        return "港澳台"
+    return "地方及其他"
+
+
+def parse_entries(text: str) -> list[tuple[str, str]]:
     """Pair each #EXTINF line with the following stream URL."""
     entries: list[tuple[str, str]] = []
     pending: str | None = None
@@ -96,7 +130,7 @@ def parse_entries(text: str, transform) -> list[tuple[str, str]]:
         if not line:
             continue
         if line.startswith("#EXTINF"):
-            pending = transform(line)
+            pending = line
             continue
         if line.startswith("#"):
             continue
@@ -107,7 +141,7 @@ def parse_entries(text: str, transform) -> list[tuple[str, str]]:
 
 
 def main() -> None:
-    entries: list[tuple[str, str]] = []
+    raw_entries: list[tuple[str, str, str]] = []
     seen_urls: set[str] = set()
 
     for label, url, mode in SOURCES:
@@ -117,31 +151,44 @@ def main() -> None:
             print(f"[skip] {label} ({url}): {exc}")
             continue
 
-        if mode == "au":
-            transform = lambda line: set_group_title(line, "澳洲本地")
-        elif mode == "zho":
-            translated_text = "".join(zho_transform(line) for line in text.splitlines(keepends=True))
+        if mode == "zho":
+            translated_text = "".join(
+                zho_transform(line) for line in text.splitlines(keepends=True)
+            )
             ZHO_OUTPUT.write_text(translated_text, encoding="utf-8")
             print(f"[saved] {ZHO_OUTPUT.name}: {len(translated_text.splitlines())} lines")
-            transform = lambda line: zho_transform(line, overseas=True)
-        else:
-            transform = lambda line: line
 
-        source_entries = parse_entries(text, transform)
+        source_entries = parse_entries(text)
         added = 0
         for extinf, stream_url in source_entries:
             if stream_url in seen_urls:
                 continue
             seen_urls.add(stream_url)
-            entries.append((extinf, stream_url))
+            raw_entries.append((extinf, stream_url, mode))
             added += 1
         print(f"[ok] {label}: {len(source_entries)} channels, {added} added")
 
+    buckets: dict[str, list[tuple[str, str]]] = {
+        category: [] for category in CATEGORY_ORDER
+    }
+    for extinf, stream_url, mode in raw_entries:
+        if mode == "zho":
+            category = "海外中文"
+        elif mode == "au":
+            category = "澳洲本地"
+        else:
+            category = classify_cn(extinf)
+        buckets[category].append((set_group_title(extinf, category), stream_url))
+
     output = "#EXTM3U\n" + "".join(
-        f"{extinf}\n{stream_url}\n" for extinf, stream_url in entries
+        f"{extinf}\n{stream_url}\n"
+        for category in CATEGORY_ORDER
+        for extinf, stream_url in buckets[category]
     )
     ALL_OUTPUT.write_text(output, encoding="utf-8")
-    print(f"[saved] {ALL_OUTPUT.name}: {len(entries)} channels, {len(seen_urls)} unique URLs")
+    print(f"[saved] {ALL_OUTPUT.name}: {len(raw_entries)} channels")
+    for category in CATEGORY_ORDER:
+        print(f"  {category}: {len(buckets[category])}")
 
 
 if __name__ == "__main__":
